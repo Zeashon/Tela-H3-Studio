@@ -12699,6 +12699,75 @@ def api_gallery_delete(req: DeleteGalleryReq) -> dict[str, Any]:
     return {"ok": True, "deleted": deleted}
 
 
+def _purge_output_artifact(kind: str, rel: str) -> list[str]:
+    """级联删除一个输出作品：主文件 + .meta.json 旁挂 + swap 的 orig-ref 对。
+
+    与 /api/gallery/delete 同语义，供历史记录删除复用。路径越界/不存在时静默跳过。
+    """
+    folder_map = {"swap": "swaps", "video": "videos", "image": "images", "upscale": "upscales"}
+    folder = folder_map.get((kind or "").strip().lower())
+    rel_target = (rel or "").strip()
+    if not folder or not rel_target or ".." in rel_target or rel_target.startswith(("/", "\\")):
+        return []
+    base_dir = (OUTPUT_DIR / folder).resolve()
+    try:
+        target = (base_dir / rel_target).resolve()
+    except OSError:
+        return []
+    if not target.is_relative_to(base_dir) or target == base_dir or not target.is_file():
+        return []
+    deleted: list[str] = []
+    try:
+        target.unlink()
+        deleted.append(target.name)
+    except OSError:
+        pass
+    meta_sidecar = target.with_suffix(".meta.json")
+    if meta_sidecar.is_file():
+        try:
+            meta_sidecar.unlink(missing_ok=True)
+            deleted.append(meta_sidecar.name)
+        except OSError:
+            pass
+    if (kind or "").strip().lower() == "swap":
+        orig_pair = (target.parent / f"{target.stem}_orig_ref.mp4").resolve()
+        if orig_pair.is_relative_to(base_dir) and orig_pair.is_file():
+            try:
+                orig_pair.unlink(missing_ok=True)
+                deleted.append(orig_pair.name)
+            except OSError:
+                pass
+    return deleted
+
+
+def _purge_prompt_cache_for_prompt(prompt_text: str) -> int:
+    """删除内容前缀匹配的提示词缓存文件（outputs/cache/*_prompt.txt）。
+
+    缓存文件是每次渲染前写给 tela.exe 的临时 UTF-8 文件，删除任务时一并清理，
+    避免磁盘上堆积无引用的提示词碎片。匹配失败时静默返回 0。
+    """
+    text = (prompt_text or "").strip()
+    if len(text) < 8:
+        return 0
+    needle = text[:80]
+    cache_dir = OUTPUT_DIR / "cache"
+    if not cache_dir.is_dir():
+        return 0
+    removed = 0
+    for p in cache_dir.glob("*_prompt.txt"):
+        try:
+            if not p.is_file():
+                continue
+            with open(p, "r", encoding="utf-8", errors="ignore") as fh:
+                head = fh.read(len(needle))
+            if head == needle:
+                p.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
 @app.post("/api/open-folder")
 def api_open_folder() -> dict[str, Any]:
     if os.name == "nt":
@@ -15688,24 +15757,42 @@ def api_history_rerun(task_id: str) -> dict[str, Any]:
 
 @app.delete("/api/history/{task_id}")
 def api_history_delete_one(task_id: str) -> dict[str, Any]:
-    deleted = TASK_HISTORY.delete_one(task_id)
-    if not deleted:
+    item = TASK_HISTORY.get(task_id)
+    if item is None:
         raise HTTPException(status_code=404, detail="找不到指定任务记录")
-    return {"ok": True, "total": TASK_HISTORY.count()}
+    TASK_HISTORY.delete_one(task_id)
+    kind = str(item.get("kind") or "")
+    rel = str(item.get("output_rel") or item.get("output_name") or "")
+    files = _purge_output_artifact(kind, rel)
+    prompts = _purge_prompt_cache_for_prompt(str(item.get("prompt") or ""))
+    return {"ok": True, "total": TASK_HISTORY.count(), "files_deleted": files, "prompts_deleted": prompts}
 
 
 @app.post("/api/history/delete-many")
 def api_history_delete_many(req: TaskIdsReq) -> dict[str, Any]:
-    removed = TASK_HISTORY.delete_many(req.ids)
-    return {"ok": True, "deleted": removed, "total": TASK_HISTORY.count()}
+    id_list = [str(tid) for tid in (req.ids or []) if tid]
+    if not id_list:
+        return {"ok": True, "deleted": 0, "total": TASK_HISTORY.count()}
+    items = [it for it in (TASK_HISTORY.get(tid) for tid in id_list) if it]
+    removed = TASK_HISTORY.delete_many(id_list)
+    files: list[str] = []
+    for it in items:
+        files += _purge_output_artifact(str(it.get("kind") or ""), str(it.get("output_rel") or it.get("output_name") or ""))
+        _purge_prompt_cache_for_prompt(str(it.get("prompt") or ""))
+    return {"ok": True, "deleted": removed, "total": TASK_HISTORY.count(), "files_deleted": files}
 
 
 @app.post("/api/history/clear")
 def api_history_clear(req: TaskClearReq) -> dict[str, Any]:
     if not req.confirm:
         raise HTTPException(status_code=400, detail="清空历史任务需要二次确认")
+    items = TASK_HISTORY.list_items(limit=500)
     removed = TASK_HISTORY.clear()
-    return {"ok": True, "cleared": removed, "total": 0}
+    files: list[str] = []
+    for it in items:
+        files += _purge_output_artifact(str(it.get("kind") or ""), str(it.get("output_rel") or it.get("output_name") or ""))
+        _purge_prompt_cache_for_prompt(str(it.get("prompt") or ""))
+    return {"ok": True, "cleared": removed, "total": 0, "files_deleted": files}
 
 
 def _build_mcp_bridge() -> McpBridge:

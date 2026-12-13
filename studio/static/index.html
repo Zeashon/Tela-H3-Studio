@@ -895,9 +895,9 @@
   .gal-x {
     position: absolute; top: 4px; right: 4px; width: 20px; height: 20px; border-radius: 50%;
     border: none; background: rgba(15,23,42,0.7); color: #fff; font-size: 12px; cursor: pointer;
-    display: none; align-items: center; justify-content: center;
+    display: flex; align-items: center; justify-content: center;
   }
-  .gal-card:hover .gal-x { display: flex; }
+  .gal-card:hover .gal-x { display: flex; background: rgba(220,38,38,0.85); }
   .gal-n { padding: 5px 7px; font-size: 11px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   /* ================= MODALS ================= */
@@ -10278,6 +10278,22 @@ async function submitGeneration(skipWarningConfirm = false, queueMode = false) {
   _submittingGen = true;
   pendingQueueMode = !!queueMode;
   try {
+    // ── 修复：state 与 DOM 可能脱节（程序化写入、AI 写词恢复、模式重渲染等路径不触发 oninput）。
+    // 提交前以 DOM 真实值为准回读 state，并保持新手/专业两个提示词框一致。──
+    const _reconcilePrompt = (bId, pId, st) => {
+      const bEl = document.getElementById(bId), pEl = document.getElementById(pId);
+      const domVal = String((pEl && pEl.value.trim()) ? pEl.value : (bEl ? bEl.value : '') || '').trim();
+      st.prompt = domVal;
+      if (bEl && bEl.value !== domVal) bEl.value = domVal;
+      if (pEl && pEl.value !== domVal) pEl.value = domVal;
+    };
+    if (task === 'video') _reconcilePrompt('bVidPrompt', 'pVidPrompt', state.video);
+    if (task === 'image') _reconcilePrompt('bImgPrompt', 'pImgPrompt', state.image);
+    if (task === 'swap') {
+      const bEl = document.getElementById('bSwapEditPrompt'), pEl = document.getElementById('pSwapCustomPrompt');
+      const domVal = String((pEl && pEl.value.trim()) ? pEl.value : (bEl ? bEl.value : '') || '').trim();
+      state.swap.customPrompt = domVal;
+    }
     if (task === 'swap') {
       if ((!state.swap.rolePath && !(state.swap.refmods || []).length) || !state.swap.vidPath) {
         if (mode === 'pro') expandStep('ps-2');
@@ -11057,7 +11073,7 @@ function renderGallery() {
 
 async function deleteGallery(kind, name, rel = '') {
   const disp = rel || name;
-  if (!confirm(I18n.text('确定删除作品 ' + I18n.protect(disp) + '？'))) return;
+  if (!confirm(I18n.text('确定删除作品 ' + I18n.protect(disp) + '？将同时删除磁盘上的输出文件与提示词缓存。'))) return;
   try {
     await apiJson('/api/gallery/delete', { method: 'POST', body: JSON.stringify({ kind, name, rel: rel || name }) });
     if (activeStageItem && ((activeStageItem.rel || activeStageItem.name) === disp)) activeStageItem = null;
@@ -11845,25 +11861,25 @@ async function deleteHistoryTask(id) {
     await apiJson(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
     historySelected.delete(id);
     await loadHistoryList();
-    toast('已删除历史记录');
+    toast('已删除历史记录及关联文件');
   } catch (err) { toast(err.message); }
 }
 
 async function deleteSelectedHistory() {
   const ids = [...historySelected];
   if (!ids.length) return toast('请先勾选要删除的历史记录');
-  if (!confirm(I18n.text(`确定删除所选 ${ids.length} 条历史记录？`))) return;
+  if (!confirm(I18n.text(`确定删除所选 ${ids.length} 条历史记录？将同时删除关联的输出文件与提示词缓存。`))) return;
   try {
     await apiJson('/api/history/delete-many', { method: 'POST', body: JSON.stringify({ ids }) });
     historySelected.clear();
     await loadHistoryList();
-    toast('已完成批量删除');
+    toast('已完成批量删除（含关联文件）');
   } catch (err) { toast(err.message); }
 }
 
 async function clearAllHistory() {
   if (!historyItems.length) return toast('当前没有历史记录');
-  if (!confirm(I18n.text('确定清空全部历史任务记录？该操作不可恢复。'))) return;
+  if (!confirm(I18n.text('确定清空全部历史任务记录？将同时删除全部关联输出文件与提示词缓存，该操作不可恢复。'))) return;
   try {
     await apiJson('/api/history/clear', { method: 'POST', body: JSON.stringify({ confirm: true }) });
     historySelected.clear();
